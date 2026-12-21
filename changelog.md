@@ -1,7 +1,12 @@
 # Changelog AtmoSwing-vigicrues
 
 
-## Version à venir
+## v1.3.3 - 21 Décembre 2026
+
+### Ajouts
+
+*   `TransferSftpOut` : le transfert est retenté en cas d'échec de connexion ou de transfert (ex. proxy qui ne parvient pas à joindre le serveur). Nouvelles options `attempts` (nombre de tentatives, 3 par défaut) et `retry_delay` (délai entre les tentatives, 60 s par défaut). Les fichiers déjà envoyés ne sont pas renvoyés. Les échecs d'authentification ne sont pas retentés, afin de ne pas faire bannir l'adresse IP par le serveur.
+*   `TransferSftpOut` : nouvelle option `timeout`, délai maximal d'établissement de la connexion (30 s par défaut), désormais aussi appliqué aux connexions directes (sans proxy).
 
 ### Corrections
 
