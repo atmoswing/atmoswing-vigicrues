@@ -3,6 +3,11 @@
 
 ## Version à venir
 
+### Ajouts
+
+*   `TransferSftpOut` : le transfert est retenté en cas d'échec de connexion ou de transfert (ex. proxy qui ne parvient pas à joindre le serveur). Nouvelles options `attempts` (nombre de tentatives, 3 par défaut) et `retry_delay` (délai entre les tentatives, 60 s par défaut). Les fichiers déjà envoyés ne sont pas renvoyés. Les échecs d'authentification ne sont pas retentés, afin de ne pas faire bannir l'adresse IP par le serveur.
+*   `TransferSftpOut` : nouvelle option `timeout`, délai maximal d'établissement de la connexion (30 s par défaut), désormais aussi appliqué aux connexions directes (sans proxy).
+
 ### Corrections
 
 *   En cas d'échec d'AtmoSwing Forecaster, ses sorties standard et d'erreur sont journalisées : elles contiennent les erreurs survenues avant l'écriture de son journal (fichier batch introuvable ou invalide, par exemple).

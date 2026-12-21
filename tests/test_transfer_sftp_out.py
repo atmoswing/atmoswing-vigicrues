@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import socket
 import types
 from datetime import datetime
 
@@ -25,6 +26,33 @@ def options():
     return action_options
 
 
+class FakeSocket:
+    def settimeout(self, value):
+        pass
+
+    def close(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def no_network_no_wait(request, monkeypatch):
+    """
+    Sans serveur SFTP (tests non marqués 'sftp') : pas de connexion réelle, et
+    pas d'attente entre les tentatives. Les délais demandés sont enregistrés.
+    """
+    connections = []
+    sleeps = []
+    if request.node.get_closest_marker('sftp') is None:
+        def fake_create_connection(address, timeout=None):
+            connections.append((address, timeout))
+            return FakeSocket()
+
+        monkeypatch.setattr(socket, 'create_connection', fake_create_connection)
+    monkeypatch.setattr(asv.disseminations.transfer_sftp_out.time, 'sleep',
+                        sleeps.append)
+    return types.SimpleNamespace(connections=connections, sleeps=sleeps)
+
+
 @pytest.fixture
 def forecast_files():
     return glob.glob(DIR_PATH + "/files/atmoswing-forecasts-v2.1/2022/12/16/*.nc")
@@ -45,6 +73,7 @@ def test_proxy_type_is_used_for_sftp_connection(options, forecast_files,
     options['proxy_type'] = 'SOCKS5'
     options['proxy_username'] = 'utilisateur'
     options['proxy_password'] = 1234
+    options['attempts'] = 1
     tunnels = []
 
     def fake_connect_via_proxy(*args, **kwargs):
@@ -60,7 +89,8 @@ def test_proxy_type_is_used_for_sftp_connection(options, forecast_files,
     assert not action.run(datetime(2022, 12, 16, 00))
     assert tunnels == [(('socks5', 'proxy.local', 1080, options['hostname'],
                          int(options['port'])),
-                        {'username': 'utilisateur', 'password': '1234'})]
+                        {'timeout': 30.0, 'username': 'utilisateur',
+                         'password': '1234'})]
 
 
 def test_unknown_proxy_type_is_rejected(options):
@@ -125,24 +155,26 @@ def test_upload_replaces_remote_exports_in_error(options, local_exports, monkeyp
     assert sftp.uploaded == expected
 
 
+# (erreur, message, nombre de tentatives avec la valeur par défaut 'attempts: 3').
+# Les échecs d'authentification ne sont jamais retentés.
 SSH_ERRORS = [
     (paramiko.ssh_exception.PasswordRequiredException("clé"),
-     "PasswordRequiredException"),
+     "PasswordRequiredException", 1),
     (paramiko.ssh_exception.BadAuthenticationType("refusé", ['publickey']),
-     "BadAuthenticationType"),
+     "BadAuthenticationType", 1),
     (paramiko.ssh_exception.AuthenticationException("refusé"),
-     "AuthenticationException"),
-    (paramiko.ssh_exception.ChannelException(1, "canal"), "ChannelException"),
+     "AuthenticationException", 1),
+    (paramiko.ssh_exception.ChannelException(1, "canal"), "ChannelException", 3),
     (paramiko.ssh_exception.ProxyCommandFailure("proxy", "échec"),
-     "ProxyCommandFailure"),
-    (paramiko.ssh_exception.SSHException("ssh"), "SSHException"),
-    (FileNotFoundError("absent"), "FileNotFoundError"),
+     "ProxyCommandFailure", 3),
+    (paramiko.ssh_exception.SSHException("ssh"), "SSHException", 3),
+    (FileNotFoundError("absent"), "FileNotFoundError", 1),
 ]
 
 
-@pytest.mark.parametrize('error, message', SSH_ERRORS)
+@pytest.mark.parametrize('error, message, attempts', SSH_ERRORS)
 def test_sftp_errors_are_reported(options, local_exports, monkeypatch, caplog, error,
-                                  message):
+                                  message, attempts, no_network_no_wait):
     closed = []
 
     def connect(hostkey, username, password):
@@ -155,7 +187,8 @@ def test_sftp_errors_are_reported(options, local_exports, monkeypatch, caplog, e
     action.feed(local_exports)
     assert not action.run(datetime(2022, 12, 16, 00))
     assert f"SFTP {message}" in caplog.text
-    assert closed == [True]
+    assert closed == [True] * attempts
+    assert no_network_no_wait.sleeps == [60.0] * (attempts - 1)
 
 
 def test_known_hosts_key_is_used_for_sftp_connection(options, local_exports,
@@ -179,3 +212,111 @@ def test_known_hosts_key_is_used_for_sftp_connection(options, local_exports,
     action.feed(local_exports)
     assert action.run(datetime(2022, 12, 16, 00))
     assert host_keys_used == [key]
+
+
+def fake_transport(connect):
+    """Transport factice dont la méthode connect est fournie."""
+    def factory(sock):
+        return types.SimpleNamespace(connect=connect, close=lambda: None)
+    return factory
+
+
+def test_upload_is_retried_after_a_proxy_failure(options, local_exports, monkeypatch,
+                                                 caplog, no_network_no_wait):
+    options['proxy_host'] = 'proxy.local'
+    options['proxy_port'] = 8080
+    options['timeout'] = '45'
+    options['retry_delay'] = 10
+    tunnels = []
+
+    def flaky_connect_via_proxy(*args, **kwargs):
+        tunnels.append(kwargs['timeout'])
+        if len(tunnels) == 1:
+            raise asv.Error("Échec de la connexion via le proxy "
+                            "(HTTP/1.1 502 cannotconnect).")
+        return FakeSocket()
+
+    sftp = FakeSftp({})
+    monkeypatch.setattr(asv.utils, 'connect_via_proxy', flaky_connect_via_proxy)
+    monkeypatch.setattr(paramiko, 'Transport', fake_transport(
+        lambda hostkey, username, password: None))
+    monkeypatch.setattr(paramiko.SFTPClient, 'from_transport',
+                        lambda transport: sftp)
+
+    action = asv.TransferSftpOut('Upload over SFTP', options)
+    action.feed(local_exports)
+    assert action.run(datetime(2022, 12, 16, 00))
+    assert tunnels == [45.0, 45.0]
+    assert no_network_no_wait.sleeps == [10.0]
+    assert "502 cannotconnect" in caplog.text
+    assert "Nouvelle tentative de diffusion SFTP (2/3) dans 10 s." in caplog.text
+    assert sftp.uploaded == ['ok.json', 'error.json', 'forecast.nc']
+
+
+def test_upload_fails_after_all_attempts(options, local_exports, monkeypatch,
+                                         no_network_no_wait):
+    options['attempts'] = 5
+    options['retry_delay'] = 0
+    attempts = []
+
+    def connect(hostkey, username, password):
+        attempts.append(True)
+        raise paramiko.ssh_exception.SSHException("Error reading SSH protocol banner")
+
+    monkeypatch.setattr(paramiko, 'Transport', fake_transport(connect))
+
+    action = asv.TransferSftpOut('Upload over SFTP', options)
+    action.feed(local_exports)
+    assert not action.run(datetime(2022, 12, 16, 00))
+    assert len(attempts) == 5
+    assert no_network_no_wait.sleeps == [0.0] * 4
+
+
+def test_direct_connection_uses_timeout(options, local_exports, monkeypatch,
+                                        no_network_no_wait):
+    options['timeout'] = 12.5
+    sockets = []
+
+    def transport(sock):
+        sockets.append(sock)
+        return types.SimpleNamespace(
+            connect=lambda hostkey, username, password: None, close=lambda: None)
+
+    monkeypatch.setattr(paramiko, 'Transport', transport)
+    monkeypatch.setattr(paramiko.SFTPClient, 'from_transport',
+                        lambda transport: FakeSftp({}))
+
+    action = asv.TransferSftpOut('Upload over SFTP', options)
+    action.feed(local_exports)
+    assert action.run(datetime(2022, 12, 16, 00))
+    assert no_network_no_wait.connections == [
+        ((options['hostname'], int(options['port'])), 12.5)]
+    assert isinstance(sockets[0], FakeSocket)
+
+
+def test_retry_options_default_values(options):
+    for key in ('timeout', 'attempts', 'retry_delay'):
+        options.pop(key, None)
+    options['retry_delay'] = ''
+    action = asv.TransferSftpOut('Upload over SFTP', options)
+    assert action.timeout == 30
+    assert action.attempts == 3
+    assert action.retry_delay == 60
+
+
+@pytest.mark.parametrize('key, value', [
+    ('timeout', 0), ('timeout', 'abc'), ('attempts', 0), ('attempts', -2),
+    ('retry_delay', -1), ('attempts', 'trois'),
+])
+def test_invalid_retry_options_are_rejected(options, key, value):
+    options[key] = value
+    with pytest.raises(asv.Error):
+        asv.TransferSftpOut('Upload over SFTP', options)
+
+
+def test_single_attempt_is_allowed(options):
+    options['attempts'] = 1
+    options['retry_delay'] = 0
+    action = asv.TransferSftpOut('Upload over SFTP', options)
+    assert action.attempts == 1
+    assert action.retry_delay == 0

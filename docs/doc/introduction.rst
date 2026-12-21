@@ -164,6 +164,9 @@ Un exemple de fichier de configuration est présenté ci-dessous :
           proxy_host: ''
           proxy_port: ''
           remote_dir: 'upload/json'
+          timeout: 30
+          attempts: 3
+          retry_delay: 60
 
       - name: Transfer SFTP prv
         uses: TransferSftpOut
