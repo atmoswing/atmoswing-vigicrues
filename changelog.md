@@ -1,7 +1,7 @@
 # Changelog AtmoSwing-vigicrues
 
 
-## Version à venir
+## v1.3.3 - 21 Décembre 2026
 
 ### Ajouts
 
